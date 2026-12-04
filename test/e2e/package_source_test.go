@@ -71,7 +71,9 @@ func TestPackageSource(t *testing.T) {
 			case rpmImage(image):
 				vars.Ext, build = "rpm", buildRPM
 			case image == "leap156":
-				vars.Ext, build = "rpm", strings.Replace(buildRPM, "dnf -y -q install", "zypper -n -q install", 1)
+				// The image has rpm-build already: a zypper install here
+				// refreshes from the mirrors, which stalled for 15 minutes (#1661).
+				vars.Ext, build = "rpm", strings.Replace(buildRPM, "dnf -y -q install rpm-build", "rpm -q rpm-build", 1)
 			}
 			h.exec("", "sh", "-c", build)
 			installed := func() string {
