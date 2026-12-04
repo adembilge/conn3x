@@ -3,8 +3,9 @@ param($A)
 # SPDX-License-Identifier: MPL-2.0
 $r = @{ in_store = $false; has_key = $false; file_exists = $false; file_sha256 = ''; thumbprint = [string]$A.thumbprint }
 # An import has no recorded thumbprint, so it takes the file's own.
-# X509Certificate2 reads a DER or PEM file; Go never asks this of a .pfx.
-if ($A.from_file -and -not $r.thumbprint -and (Test-Path -LiteralPath $A.path -PathType Leaf)) {
+# X509Certificate2's file constructor only reads a DER or PEM file, but given
+# a PKCS#12 one it can persist its key, so never a .pfx or .p12, whatever Go asks.
+if ($A.from_file -and -not $r.thumbprint -and [string]$A.path -notmatch '\.(pfx|p12)$' -and (Test-Path -LiteralPath $A.path -PathType Leaf)) {
   $r.thumbprint = ([Security.Cryptography.X509Certificates.X509Certificate2]::new([string]$A.path)).Thumbprint
 }
 if ($r.thumbprint) {
