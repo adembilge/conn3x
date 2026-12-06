@@ -38,15 +38,15 @@ import (
 
 type runOptions struct {
 	inventory, circuits, module, task, plan, args, user, connection, keyFile, knownHosts, batchSize string
-	becomePasswordFile, becomeUser, maxFailures                                         string
-	port, forks, timeout, taskTimeout                                                   int
-	become, check, json, listHosts                                                      bool
-	pattern                                                                             string
-	factFilter                                                                          []string                  // -m facts -a 'filter=...'
-	tmpl                                                                                map[string][]templatePart // -a's {{ name }}s, by argument
-	vaultPasswordFile                                                                   string
-	extraVars                                                                           []string // -e, in order
-	vaultIDs                                                                            []string // -vault-id, in order
+	becomePasswordFile, becomeUser, maxFailures                                                     string
+	port, forks, timeout, taskTimeout                                                               int
+	become, check, json, listHosts                                                                  bool
+	pattern                                                                                         string
+	factFilter                                                                                      []string                  // -m facts -a 'filter=...'
+	tmpl                                                                                            map[string][]templatePart // -a's {{ name }}s, by argument
+	vaultPasswordFile                                                                               string
+	extraVars                                                                                       []string // -e, in order
+	vaultIDs                                                                                        []string // -vault-id, in order
 }
 
 func runCommand() command.Command {
