@@ -6,6 +6,7 @@ package ansible
 import (
 	"cmp"
 	"fmt"
+	"net"
 	"path"
 	"regexp"
 	"slices"
@@ -559,6 +560,96 @@ func winLineinfileModule(in *input) ([]step, string) {
 	return steps, ""
 }
 
+// winHostsPath is the hosts file win_hosts edits.
+const winHostsPath = `C:\Windows\System32\drivers\etc\hosts`
+
+// winHostsModule converts ansible.windows.win_hosts, which keeps entries in
+// the hosts file, as one windows_line step on that file. Ansible keys an
+// entry by address family and canonical name, so the step's regexp matches
+// those and an old entry for the name is replaced where it stands. action
+// add and remove depend on what is already on the line, so they stay a TODO.
+func winHostsModule(in *input) ([]step, string) {
+	absent := in.state("present", "present", "absent") == "absent"
+	ip, name := in.str("ip_address"), in.str("canonical_name")
+	action := in.str("action")
+	if in.problem != "" {
+		return nil, in.problem
+	}
+	switch action {
+	case "", "set":
+	case "add", "remove":
+		return nil, "sets action " + action + ", which depends on what is already on the line; windows_line keeps one line"
+	default:
+		return nil, fmt.Sprintf("action %q has no Conn3x equivalent", action)
+	}
+	if ip != "" && net.ParseIP(ip) == nil {
+		return nil, fmt.Sprintf("has ip_address %q, which isn't an IP address, so Ansible fails it", ip)
+	}
+	// The line is split on whitespace, so a name with any, or a # that starts
+	// a comment, would be read back as something else.
+	if strings.ContainsAny(name, " \t\r\n#\x00") || strings.Contains(name, "${") || strings.Contains(name, "{{") {
+		return nil, "has a canonical_name that is not one name, or is still a template"
+	}
+	if absent {
+		if ip == "" && name == "" {
+			return nil, "removes an entry without an ip_address or a canonical_name, which empties the hosts file; write the file with a windows_copy step"
+		}
+		return one("windows_line", []attr{
+			s("path", winHostsPath), s("regexp", winHostsAbsentRegexp(ip, name)), s("state", "absent"),
+		})
+	}
+	switch {
+	case ip == "":
+		return nil, "has no ip_address"
+	case name == "":
+		return nil, "has no canonical_name"
+	}
+	fields := []string{ip, name}
+	for _, a := range in.list("aliases") {
+		if strings.ContainsAny(a, " \t\r\n#\x00") || strings.Contains(a, "${") || strings.Contains(a, "{{") {
+			return nil, fmt.Sprintf("has the alias %q, which is not one name, or is still a template", a)
+		}
+		fields = append(fields, a)
+	}
+	if in.problem != "" {
+		return nil, in.problem
+	}
+	note := "Ansible also takes the name and the aliases off any other line that carries them as aliases; this step takes the name off no line but the entry's own."
+	return one("windows_line", []attr{
+		s("path", winHostsPath), s("line", strings.Join(fields, " ")), s("regexp", winHostsPresentRegexp(ip, name)),
+	}, note)
+}
+
+// winHostsAddress matches an address of the same family as ip: four dotted
+// numbers for IPv4, or anything with a colon in it for IPv6.
+func winHostsAddress(ip string) string {
+	if strings.Contains(ip, ":") {
+		return `[0-9a-f:.]*:[0-9a-f:.]*`
+	}
+	return `[0-9]{1,3}(?:\.[0-9]{1,3}){3}`
+}
+
+// winHostsPresentRegexp matches a hosts line whose first field is an address
+// of ip's family and whose second is name, in any case. Ansible compares
+// with -eq, which ignores case.
+func winHostsPresentRegexp(ip, name string) string {
+	return `(?i)^\s*` + winHostsAddress(ip) + `\s+` + regexp.QuoteMeta(name) + `(\s|$)`
+}
+
+// winHostsAbsentRegexp matches the lines state: absent removes: those with
+// ip and name, or whichever of them is set. A first field can't start with #,
+// so a commented-out entry stays.
+func winHostsAbsentRegexp(ip, name string) string {
+	addr := `[^\s#]\S*`
+	if ip != "" {
+		addr = regexp.QuoteMeta(ip)
+	}
+	if name == "" {
+		return `(?i)^\s*` + addr + `(\s|$)`
+	}
+	return `(?i)^\s*` + addr + `\s+` + regexp.QuoteMeta(name) + `(\s|$)`
+}
+
 func winUserModule(in *input) ([]step, string) {
 	if in.state("present", "present", "absent") == "absent" {
 		return nil, "removes a user; Conn3x deletes a windows_user with on_remove = \"delete\" when its step goes, so there's nothing to convert this to yet"
@@ -689,6 +780,120 @@ func winChocolateyModule(in *input) ([]step, string) {
 		steps = append(steps, st)
 	}
 	return steps, ""
+}
+
+// winAuditPolicyModule converts win_audit_policy_system with a subcategory.
+// Its audit_type is the whole setting: success or failure missing from the
+// list turns that auditing off, and none only adds nothing.
+func winAuditPolicyModule(in *input) ([]step, string) {
+	if in.has("category") {
+		return nil, "sets every subcategory in category " + in.str("category") + "; give each one its own windows_audit_policy step"
+	}
+	if !in.has("subcategory") {
+		return nil, "has no subcategory"
+	}
+	types := in.list("audit_type")
+	if len(types) == 0 {
+		return nil, "has no audit_type"
+	}
+	var success, failure bool
+	for _, t := range types {
+		switch t {
+		case "success":
+			success = true
+		case "failure":
+			failure = true
+		case "none":
+		default:
+			return nil, fmt.Sprintf("audit_type %q isn't success, failure or none", t)
+		}
+	}
+	return one("windows_audit_policy", []attr{
+		s("subcategory", in.str("subcategory")),
+		{key: "success", val: cty.BoolVal(success)},
+		{key: "failure", val: cty.BoolVal(failure)},
+	})
+}
+
+// winPagefileModule converts community.windows.win_pagefile. Its rules, from
+// plugins/modules/win_pagefile.ps1: remove_all and automatic run before
+// state, even with the default state query (46-75); present creates or
+// resizes drive:\pagefile.sys (89-201), ignoring the sizes when
+// system_managed (118, 158); override (default true) only deletes the
+// drive's page file first (91-101); test_path only checks the drive is
+// there (104).
+func winPagefileModule(in *input) ([]step, string) {
+	st := "query"
+	if in.has("state") {
+		st = in.str("state")
+	}
+	var auto []attr
+	if in.has("automatic") {
+		auto = []attr{{key: "automatic_managed", val: cty.BoolVal(in.bool("automatic", false))}}
+	}
+	switch st {
+	case "query":
+		if in.bool("remove_all", false) {
+			return nil, "removes every page file setting; windows_pagefile's remove_others keeps the step's drive, so give it a drive"
+		}
+		if auto == nil {
+			return nil, "only reads the page file settings"
+		}
+		in.ignore("drive", "test_path", "override", "system_managed", "initial_size", "maximum_size") // only read with state present or absent
+		return one("windows_pagefile", auto)
+	case "absent":
+		return nil, "removes the page file on drive " + in.str("drive") + "; windows_pagefile has no absent: set remove_others on the step for the drive that keeps one"
+	case "present":
+	default:
+		return nil, fmt.Sprintf("state %q has no Conn3x equivalent here", st)
+	}
+	drive := strings.ToUpper(in.str("drive"))
+	if len(drive) != 1 || drive[0] < 'A' || drive[0] > 'Z' {
+		return nil, fmt.Sprintf("drive %q isn't a drive letter", drive)
+	}
+	if in.bool("automatic", false) {
+		return nil, "turns on automatic page file management and sets a page file on " + drive + "; windows_pagefile needs automatic management off for a drive"
+	}
+	attrs := []attr{s("drive", drive)}
+	switch {
+	case in.bool("system_managed", false):
+		in.ignore("initial_size", "maximum_size")
+		attrs = append(attrs, attr{key: "system_managed", val: cty.True})
+	case in.has("initial_size") && in.has("maximum_size"):
+		attrs = append(attrs, in.number("initial_size"), in.number("maximum_size"))
+	default:
+		return nil, "sets neither system_managed nor both initial_size and maximum_size"
+	}
+	attrs = append(attrs, auto...)
+	if in.bool("remove_all", false) {
+		attrs = append(attrs, attr{key: "remove_others", val: cty.True})
+	}
+	var notes []string
+	if !in.bool("override", true) {
+		notes = append(notes, "TODO(convert): override: false kept a system-managed page file's size in Ansible; this step sets the size either way.")
+	}
+	in.ignore("test_path") // the step always checks the drive is a fixed disk
+	return one("windows_pagefile", attrs, notes...)
+}
+
+// winSecurityPolicyModule converts win_security_policy one for one. Its
+// Privilege Rights warning becomes a pointer to windows_user_right, and an
+// empty value, which Ansible takes as "leave it unset", stays for review.
+func winSecurityPolicyModule(in *input) ([]step, string) {
+	for _, k := range []string{"section", "key", "value"} {
+		if !in.has(k) {
+			return nil, "has no " + k
+		}
+	}
+	section := in.str("section")
+	if strings.EqualFold(section, "Privilege Rights") {
+		return nil, "sets a user right; use windows_user_right, which sets Privilege Rights by SID"
+	}
+	value := in.str("value")
+	if value == "" {
+		return nil, "has an empty value, which leaves the key unset; windows_security_policy always sets one"
+	}
+	return one("windows_security_policy", []attr{s("section", section), s("key", in.str("key")), s("value", value)})
 }
 
 var firewallRuleID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,127}$`)
@@ -1630,4 +1835,87 @@ func winCertificateStoreModule(in *input) ([]step, string) {
 	}
 	in.ignore("key_exportable")
 	return one("windows_certificate", attrs, notes...)
+}
+
+// dscBuiltins are the resources PSDesiredStateConfiguration has in Windows
+// PowerShell 5.1, per about_DesiredStateConfiguration, less Script, whose
+// properties are code, and the WaitFor ones, which wait on other nodes.
+// win_dsc finds a resource by name alone; windows_dsc also needs its module.
+var dscBuiltins = []string{"Archive", "Environment", "File", "Group", "Log", "Package", "Registry", "Service", "User", "WindowsFeature", "WindowsOptionalFeature", "WindowsProcess"}
+
+// winDSCModule converts win_dsc for a built-in resource whose options are
+// plain values. A credential, given as two options ending in _username and
+// _password, and a templated value stay for review.
+func winDSCModule(in *input) ([]step, string) {
+	if !in.has("resource_name") {
+		return nil, "has no resource_name"
+	}
+	name := in.str("resource_name")
+	if strings.EqualFold(name, "Script") {
+		return nil, "runs the Script resource, whose properties are PowerShell code; use windows_powershell"
+	}
+	i := slices.IndexFunc(dscBuiltins, func(b string) bool { return strings.EqualFold(b, name) })
+	if i < 0 {
+		return nil, "runs DSC resource " + name + ", which win_dsc finds by name alone; windows_dsc needs its module_name too"
+	}
+	attrs := []attr{s("resource_name", dscBuiltins[i]), s("module_name", "PSDesiredStateConfiguration")}
+	if v := in.str("module_version"); v != "" && v != "latest" {
+		attrs = append(attrs, s("module_version", v))
+	}
+	props := map[string]cty.Value{}
+	for k, n := range in.args {
+		if k == "resource_name" || k == "module_version" {
+			continue
+		}
+		in.used[k] = true
+		lower := strings.ToLower(k)
+		if strings.HasSuffix(lower, "_username") || strings.HasSuffix(lower, "_password") {
+			return nil, "sets credential " + k[:strings.LastIndex(k, "_")] + ", which goes in windows_dsc's credentials_wo; write it by hand"
+		}
+		if lower == "item_name" {
+			k = "Name" // win_dsc's alias for Name
+		}
+		v, why := dscYAMLValue(in, k, n, true)
+		if why != "" {
+			return nil, why
+		}
+		props[k] = v
+	}
+	if len(props) == 0 {
+		return nil, "sets no properties"
+	}
+	return one("windows_dsc", append(attrs, attr{key: "properties", val: cty.ObjectVal(props)}))
+}
+
+// dscYAMLValue is one option's value: a bool or number as YAML types it, a
+// string, or a list of them.
+func dscYAMLValue(in *input, key string, n *yaml.Node, list bool) (cty.Value, string) {
+	switch {
+	case n.Kind == yaml.SequenceNode && list:
+		var out []cty.Value
+		for _, e := range n.Content {
+			v, why := dscYAMLValue(in, key, e, false)
+			if why != "" {
+				return cty.NilVal, why
+			}
+			out = append(out, v)
+		}
+		if len(out) == 0 {
+			return cty.EmptyTupleVal, ""
+		}
+		return cty.TupleVal(out), ""
+	case n.Kind != yaml.ScalarNode || n.Tag == "!!null":
+		return cty.NilVal, key + " isn't a plain value or a list of them"
+	case n.Tag == "!!bool":
+		return cty.BoolVal(truthy(n.Value)), ""
+	case n.Tag == "!!int" || n.Tag == "!!float":
+		if v, err := cty.ParseNumberVal(n.Value); err == nil {
+			return v, ""
+		}
+	}
+	v := in.render(key, n.Value)
+	if marks.MatchString(v) {
+		return cty.NilVal, key + " is templated; windows_dsc takes it as a plain value"
+	}
+	return cty.StringVal(v), ""
 }

@@ -139,6 +139,7 @@ var circuitModules = map[string]string{
 	"vyos_user":                    "conn3x_vyos_user",
 	"ios_config":                   "conn3x_ios_config",
 	"ios_hostname":                 "conn3x_ios_hostname",
+	"ios_banner":                   "conn3x_ios_banner",
 	"ios_interface":                "conn3x_ios_interface",
 	"ios_vlan":                     "conn3x_ios_vlan",
 	"ios_static_route":             "conn3x_ios_static_route",
@@ -162,6 +163,11 @@ var circuitModules = map[string]string{
 	"windows_file":                 "conn3x_windows_file",
 	"windows_group":                "conn3x_windows_group",
 	"windows_user_right":           "conn3x_windows_user_right",
+	"windows_audit_policy":         "conn3x_windows_audit_policy",
+	"windows_security_policy":      "conn3x_windows_security_policy",
+	"windows_volume":               "conn3x_windows_volume",
+	"windows_dsc":                  "conn3x_windows_dsc",
+	"windows_pagefile":             "conn3x_windows_pagefile",
 	"windows_iis_app_pool":         "conn3x_windows_iis_app_pool",
 	"windows_iis_site":             "conn3x_windows_iis_site",
 	"windows_firewall_rule":        "conn3x_windows_firewall_rule",
@@ -1461,6 +1467,12 @@ func stepRunOnce(body *hclsyntax.Body) (bool, hcl.Diagnostics) {
 	if w, ok := body.Attributes["when"]; ok {
 		return false, hcl.Diagnostics{{Severity: hcl.DiagError, Summary: "run_once with when",
 			Detail: "A step takes run_once or when, not both, for now: it isn't settled whether when should pick the host or decide whether the one host runs it.", Subject: w.NameRange.Ptr()}}
+	}
+	if n, ok := body.Attributes["notify"]; ok {
+		// As in Ansible, the handler runs where the step ran, and "migrate
+		// once, then restart everywhere" restarts one host (#564).
+		return true, hcl.Diagnostics{{Severity: hcl.DiagWarning, Summary: "run_once notifies one host's handler",
+			Detail: "A run_once step runs on one host, so the handlers it notifies run on that host only, as in Ansible. To run a handler on every host, notify it from a step that runs on every host, such as a command step after this one.", Subject: n.NameRange.Ptr()}}
 	}
 	return true, nil
 }

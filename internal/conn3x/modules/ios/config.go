@@ -91,6 +91,15 @@ func WithLines(config string, cmds []string) string {
 		}
 		path = path[:depth+1]
 		parent := path[depth]
+		// "no username alice", as negate writes it, takes the whole account,
+		// every "username alice ..." line, as IOS does.
+		if f := strings.Fields(text); depth == 0 && len(f) == 3 && f[0] == "no" && f[1] == "username" {
+			parent.kids = slices.DeleteFunc(parent.kids, func(k *node) bool {
+				kf := strings.Fields(k.text)
+				return len(kf) > 1 && kf[0] == "username" && kf[1] == f[2]
+			})
+			continue
+		}
 		if rest, ok := strings.CutPrefix(text, "no "); ok && parent.kid(rest) != nil {
 			parent.kids = slices.DeleteFunc(parent.kids, func(k *node) bool { return k.text == rest })
 			continue
@@ -246,10 +255,15 @@ func (c Config) indented(lines []string) []string {
 }
 
 // negate is the command that removes a line: "no x", or "x" for a line that
-// is itself a "no" form, such as "no shutdown".
+// is itself a "no" form, such as "no shutdown". A username line is the whole
+// account, and IOS XE 26.02 refuses "no username alice secret 9 <hash>" as
+// invalid input, so it becomes "no username alice".
 func negate(line string) string {
 	if rest, ok := strings.CutPrefix(line, "no "); ok {
 		return rest
+	}
+	if f := strings.Fields(line); len(f) > 2 && f[0] == "username" {
+		return "no username " + f[1]
 	}
 	return "no " + line
 }

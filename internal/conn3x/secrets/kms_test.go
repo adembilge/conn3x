@@ -16,10 +16,14 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// TestMain keeps every test off AWS: a KMS key fails at once unless a test
-// stubs kmsDecrypt itself.
+// TestMain keeps every test off AWS, Google, Azure and Vault: a remote key
+// fails at once unless a test stubs kmsDecrypt, gcpKMSDecrypt,
+// azureKVDecrypt or hcVaultDecrypt itself.
 func TestMain(m *testing.M) {
 	kmsDecrypt = noAWS
+	gcpKMSDecrypt = noGoogle
+	azureKVDecrypt = noAzure
+	hcVaultDecrypt = noVault
 	os.Exit(m.Run())
 }
 

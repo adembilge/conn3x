@@ -237,7 +237,12 @@ func TestRunAnsibleModuleHints(t *testing.T) {
 			t.Errorf("%q is a Conn3x module, so its hint would never show", name)
 		}
 	}
-	for _, want := range []string{"package", "service", "line", "file", "download", "archive", "windows_service", "windows_feature", "windows_reboot", "windows_file", "windows_powershell"} {
+	for _, want := range []string{
+		"package", "service", "line", "file", "download", "archive", "block", "iptables_rule", "repository",
+		"windows_service", "windows_feature", "windows_reboot", "windows_file", "windows_powershell",
+		"windows_update", "windows_registry_value", "windows_download", "windows_wait_for",
+		"windows_group", "windows_firewall_rule", "windows_package", "windows_scheduled_task",
+	} {
 		if _, ok := configs.Conn3xStepModules()[want]; !ok {
 			t.Errorf("a hint points at -m %s, which isn't a module", want)
 		}
@@ -289,11 +294,37 @@ func TestRunBecomeUser(t *testing.T) {
 	if got := (runOptions{becomeUser: "postgres"}).sshFor("a", nil)["become"]; got != cty.True {
 		t.Errorf("-become-user without -become: become %#v", got)
 	}
-	for _, o := range []runOptions{{module: "service"}, {task: "t.task.hcl"}, {plan: "p.plan.hcl"}} {
+	for _, o := range []runOptions{{module: "service"}, {task: "t.task.hcl"}, {plan: "p.plan.hcl"}, {module: "pip", task: "t.task.hcl"}} {
 		o.forks, o.becomeUser = 1, "postgres"
-		if err := checkRunFlags(o); err == nil || !strings.Contains(err.Error(), "doesn't apply to -m, -task or -plan") {
+		if err := checkRunFlags(o); err == nil || !strings.Contains(err.Error(), "-m command, pip, gem, as another user; it doesn't apply to other modules, -task or -plan") {
 			t.Errorf("%+v: %v", o, err)
 		}
+	}
+	// -m command, pip and gem have a user of their own, which -become-user
+	// sets unless -a gives one (#1839).
+	for _, m := range []string{"", "command", "pip", "gem"} {
+		if err := checkRunFlags(runOptions{module: m, forks: 1, becomeUser: "postgres"}); err != nil {
+			t.Errorf("-m %q: %v", m, err)
+		}
+	}
+	name := map[string]cty.Value{"name": cty.StringVal("six")}
+	for _, c := range []struct {
+		name string
+		args map[string]cty.Value
+		u    string
+		want cty.Value
+	}{
+		{"set", name, "app", cty.StringVal("app")},
+		{"none", name, "", cty.NilVal},
+		{"-a wins", map[string]cty.Value{"user": cty.StringVal("deploy")}, "app", cty.StringVal("deploy")},
+		{"null in -a", map[string]cty.Value{"user": cty.NullVal(cty.String)}, "app", cty.StringVal("app")},
+	} {
+		if got := withBecomeUser(c.args, c.u)["user"]; got != c.want {
+			t.Errorf("%s: user %#v, want %#v", c.name, got, c.want)
+		}
+	}
+	if _, ok := name["user"]; ok {
+		t.Error("withBecomeUser changed the args it was given")
 	}
 	inv := filepath.Join(t.TempDir(), "inventory.ini")
 	if err := os.WriteFile(inv, []byte("db1 ansible_host=192.0.2.1 ansible_become=yes ansible_become_user=postgres\n"), 0o644); err != nil {
@@ -301,7 +332,7 @@ func TestRunBecomeUser(t *testing.T) {
 	}
 	var out, errOut bytes.Buffer
 	o := runOptions{inventory: inv, module: "facts", pattern: "all", forks: 1, user: "u"}
-	if code := runRun(context.Background(), o, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "-a's command can run as postgres") {
+	if code := runRun(context.Background(), o, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "or -m command, pip, gem, can run as postgres") {
 		t.Errorf("-m with ansible_become_user: exit %d, %q", code, errOut.String())
 	}
 }

@@ -21,9 +21,11 @@ func TestReadInventoryRefuses(t *testing.T) {
 		"port.ini":      {"[web]\nweb1:\n", `line 2: invalid host pattern "web1:" supplied, ending in ':' is not allowed`},
 		"rport.ini":     {"web[01:03]:\n", `line 1: invalid host pattern "web[01:03]:" supplied, ending in ':' is not allowed`},
 		"bport.ini":     {"[web]\n[2001:db8::1]:\n", `line 2: invalid host pattern "[2001:db8::1]:" supplied, ending in ':' is not allowed`},
+		"dashes.ini":    {"---\nweb1\n", `line 1: invalid host pattern "---"`},
 		"nul.ini":       {"web1\x00\n", "has a NUL byte"},
 		"vars.ini":      {"[web:vars]\nnovalue\n", "line 2: expected key=value"},
-		"kind.ini":      {"[web:other]\nx\n", `line 2: unknown section kind "other"`},
+		"kind.ini":      {"[web:other]\nx\n", `line 1: [web:other] has unknown kind "other"`},
+		"kindempty.ini": {"[web:host]\n[db]\ndb1\n", `line 1: [web:host] has unknown kind`},
 		"quote.ini":     {"web1 a='open\n", "line 1:"},
 		"nokv.ini":      {"[web]\nweb1 ansible_user ops\n", `line 2: "ansible_user" isn't key=value`},
 		"range.ini":     {"web[1:x]\n", `line 1: host pattern "web[1:x]"`},
@@ -40,6 +42,7 @@ func TestReadInventoryRefuses(t *testing.T) {
 		"hostlist.yml":  {"all:\n  children:\n    web:\n      hosts:\n        - web1\n        - web2\n", `line 5: group "web": hosts must be a mapping of host names, not a list`},
 		"varslist.yml":  {"all:\n  vars:\n    - a=1\n", `line 3: group "all": vars must be a mapping of variables, not a list`},
 		"kids.json":     {"{\"all\": {\"children\": [\"web\"]}}\n", `group "all": children must be a mapping of group names, not a list`},
+		"kids.ini":      {"[prod:children]\nweb db\n[web]\nweb1\n[db]\ndb1\n", `line 2: [prod:children] takes one group name`},
 	} {
 		p := filepath.Join(t.TempDir(), name)
 		writeFile(t, p, c.src)
@@ -49,10 +52,30 @@ func TestReadInventoryRefuses(t *testing.T) {
 	}
 }
 
+// [name:hosts] is the same section as [name], as Ansible reads it.
+func TestReadInventoryHostsKind(t *testing.T) {
+	for name, src := range map[string]string{
+		"plain":      "[web]\nweb1\n",
+		"hosts kind": "[web:hosts]\nweb1\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "hosts.ini")
+			writeFile(t, p, src)
+			inv, err := ReadInventory(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := inv.Group("web").Names(); !slices.Equal(got, []string{"web1"}) {
+				t.Errorf("web = %v, want web1", got)
+			}
+		})
+	}
+}
+
 func TestReadInventorySectionComment(t *testing.T) {
 	src := "[web]  # front ends\nweb1 ansible_host=192.0.2.10\n" +
 		"[web:vars]  # shared\nhttp_port=80\n" +
-		"[edge:children] # all front ends\nweb\n"
+		"[edge:children] # all front ends\nweb  # front ends\n"
 	for _, name := range []string{"hosts.ini", "hosts"} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), name)
@@ -71,6 +94,52 @@ func TestReadInventorySectionComment(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReadInventoryYAMLUnknownKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hosts.yml")
+	writeFile(t, path, "web:\n  host:\n    ignored: {}\n")
+	inv, err := ReadInventory(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{path + `: group "web" has key "host", which was skipped: a group takes hosts, vars and children; did you mean "hosts"?`}
+	if !slices.Equal(inv.Warnings, want) {
+		t.Errorf("warnings = %q, want %q", inv.Warnings, want)
+	}
+	if got := inv.Ordered("all"); len(got) != 0 {
+		t.Errorf("hosts = %v, want none from the skipped key", got)
+	}
+
+	writeFile(t, path, "web:\n  hosts:\n    web1: {}\n  vars:\n    tier: frontend\n  children:\n    edge: {}\n")
+	valid, err := ReadInventory(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(valid.Warnings) != 0 {
+		t.Errorf("valid group warns: %q", valid.Warnings)
+	}
+}
+
+func TestReadInventoryDirectoryYAMLWarnings(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "a.yml")
+	second := filepath.Join(dir, "b.yml")
+	writeFile(t, first, "zed:\n  zoo: {}\nalpha:\n  vras: {}\n  host: {}\n")
+	writeFile(t, second, "web:\n  host: {}\n")
+	inv, err := ReadInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		first + `: group "alpha" has key "host", which was skipped: a group takes hosts, vars and children; did you mean "hosts"?`,
+		first + `: group "alpha" has key "vras", which was skipped: a group takes hosts, vars and children; did you mean "vars"?`,
+		first + `: group "zed" has key "zoo", which was skipped: a group takes hosts, vars and children`,
+		second + `: group "web" has key "host", which was skipped: a group takes hosts, vars and children; did you mean "hosts"?`,
+	}
+	if !slices.Equal(inv.Warnings, want) {
+		t.Errorf("warnings = %q, want %q", inv.Warnings, want)
 	}
 }
 

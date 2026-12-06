@@ -109,6 +109,11 @@ type converter struct {
 	// repository task after them, by task, with the key they import;
 	// keyFrom that key, by the apt_repository task that takes it.
 	keyFolded, keyFrom map[*yaml.Node]string
+	// formatFolded holds win_format tasks that fold into the win_partition
+	// task before them, with the drive letter; formatFor their arguments,
+	// by that win_partition task.
+	formatFolded map[*yaml.Node]string
+	formatFor    map[*yaml.Node]map[string]*yaml.Node
 	// capPaths counts the play's capabilities tasks by the path each sets.
 	capPaths map[string]int
 	// cronFiles counts the play's cron tasks by the cron_file each writes.
@@ -159,6 +164,7 @@ type converter struct {
 	playNotifies map[string]bool
 	playUnread   string // a task file the play includes that can't be read before the run
 	notified     map[string]bool
+	listens      map[string][]listener // listen topic => the handlers listening, in file order
 	// factsAfter marks the current play's tasks that a later task or handler
 	// reads facts after.
 	factsAfter map[*yaml.Node]bool
@@ -483,9 +489,17 @@ func (c *converter) steps(cb *hclwrite.Body, taskNodes []taskAt, handlerNodes []
 	handlers := map[string]string{} // Ansible handler name => Conn3x handler name
 	var handlerBlocks []*hclwrite.Block
 	usedH := map[string]int{}
+	listens := c.listens
+	defer func() { c.listens = listens }()
+	c.listens = map[string][]listener{}
 	for _, h := range handlerNodes {
+		hn := scalar(mapping(h)["name"])
+		for _, topic := range listOf(mapping(h)["listen"]) {
+			c.listens[topic] = append(c.listens[topic], listener{name: hn})
+		}
 		if hname, ok := daemonReloadOnly(h); ok {
 			handlers[hname] = "" // notified, but nothing to run
+			c.listening(hname, "")
 			why := "only runs systemctl daemon-reload, which Conn3x does itself before a service step or handler acts on a unit whose file changed, so it has no handler here. If it was for a unit nothing restarts, such as a timer, add a command step that runs systemctl daemon-reload"
 			cb.AppendNewline()
 			comment(cb, fmt.Sprintf("TODO(convert): Handler %q (%s line %d) %s.", hname, c.file, h.Line, why))
@@ -498,6 +512,7 @@ func (c *converter) steps(cb *hclwrite.Body, taskNodes []taskAt, handlerNodes []
 		}
 		id := unique(slug(hname), usedH)
 		handlers[hname] = id
+		c.listening(hname, id)
 		hb := hclwrite.NewBlock("handler", []string{id})
 		if when != "" {
 			hb.Body().SetAttributeRaw("when", rawTokens(when))
@@ -564,6 +579,7 @@ func (c *converter) steps(cb *hclwrite.Body, taskNodes []taskAt, handlerNodes []
 	used := map[string]int{}
 	c.jsonPairs(tasks)
 	c.keyPairs(tasks)
+	c.formatPairs(tasks)
 	c.csrs, c.capPaths, c.cronFiles = map[string]map[string]*yaml.Node{}, map[string]int{}, map[string]int{}
 	for _, t := range tasks {
 		mod, args := moduleOf(mapping(t.node))
@@ -582,6 +598,8 @@ func (c *converter) steps(cb *hclwrite.Body, taskNodes []taskAt, handlerNodes []
 	// Since the last flush: a notifier converted, and one left for review.
 	notified, reviewed := false, false
 	section, flushAt := 0, ""
+	// Whether the task just before became a step, for a folded win_format.
+	prevConverted := false
 	for _, t := range tasks {
 		c.file = t.file
 		// Ansible flushes the handlers at the end of each play section.
@@ -594,6 +612,12 @@ func (c *converter) steps(cb *hclwrite.Body, taskNodes []taskAt, handlerNodes []
 		}
 		section, flushAt = t.section, t.flushAt
 		notifies := len(listOf(mapping(t.node)["notify"])) > 0
+		if _, ok := c.formatFolded[t.node]; ok {
+			c.settleFormat(cb, t, prevConverted)
+			prevConverted = false
+			continue
+		}
+		prevConverted = false
 		if t.reason != "" {
 			reviewed = reviewed || notifies
 			c.role.leftFacts(t.node)
@@ -622,6 +646,7 @@ func (c *converter) steps(cb *hclwrite.Body, taskNodes []taskAt, handlerNodes []
 		c.block = t
 		before := c.res.Converted
 		c.task(cb, t.node, become, vars, handlers, used)
+		prevConverted = c.res.Converted > before
 		if c.res.Converted == before {
 			c.role.leftFacts(t.node)
 			reviewed = reviewed || notifies
@@ -641,27 +666,43 @@ func (c *converter) steps(cb *hclwrite.Body, taskNodes []taskAt, handlerNodes []
 }
 
 // serial carries a play's serial over as batch_size, which rolls out the
-// circuit a batch at a time; batch_size needs strategy = "per_host".
+// circuit a batch at a time; batch_size needs strategy = "per_host". A
+// list, such as [1, 5, "50%"], carries over as a list.
 func (c *converter) serial(cb *hclwrite.Body, name string, p map[string]*yaml.Node, node *yaml.Node) {
 	n := p["serial"]
 	if n == nil {
 		return
 	}
-	v := scalar(n)
-	size, _, err := configs.ParseConn3xBatchSize(v)
+	items := []*yaml.Node{n}
+	if n.Kind == yaml.SequenceNode {
+		items = n.Content
+	}
+	sizes := make([]cty.Value, 0, len(items))
+	for _, item := range items {
+		v := scalar(item)
+		size, _, err := configs.ParseConn3xBatchSize(v)
+		if item.Kind != yaml.ScalarNode || err != nil {
+			break
+		}
+		if size > 0 {
+			sizes = append(sizes, cty.NumberIntVal(int64(size)))
+		} else {
+			sizes = append(sizes, cty.StringVal(v))
+		}
+	}
 	switch {
-	case n.Kind != yaml.ScalarNode || err != nil:
-		c.playIssue(cb, name, node, "sets serial to something other than one number of hosts or one percentage; set batch_size and max_failures on the circuit yourself")
+	case len(items) == 0 || len(sizes) < len(items):
+		c.playIssue(cb, name, node, "sets serial to something other than numbers of hosts or percentages; set batch_size and max_failures on the circuit yourself")
 		return
 	case c.roleCalls && p["roles"] != nil:
 		c.playIssue(cb, name, node, "sets serial and calls roles, which become several circuits, and a batched apply rolls out one; set batch_size on the circuit to batch")
 		return
 	}
 	cb.SetAttributeValue("strategy", cty.StringVal("per_host"))
-	if size > 0 {
-		cb.SetAttributeValue("batch_size", cty.NumberIntVal(int64(size)))
+	if n.Kind == yaml.SequenceNode {
+		cb.SetAttributeValue("batch_size", cty.TupleVal(sizes))
 	} else {
-		cb.SetAttributeValue("batch_size", cty.StringVal(v))
+		cb.SetAttributeValue("batch_size", sizes[0])
 	}
 	if m := p["max_fail_percentage"]; m != nil {
 		pct := strings.TrimSuffix(scalar(m), "%")
@@ -669,7 +710,6 @@ func (c *converter) serial(cb *hclwrite.Body, name string, p map[string]*yaml.No
 			c.playIssue(cb, name, node, "sets max_fail_percentage to something other than one percentage from 0 to 100; set max_failures on the circuit yourself")
 			return
 		}
-		comment(cb, "Ansible counts max_fail_percentage in each batch; Conn3x counts it over every host that changes.")
 		cb.SetAttributeValue("max_failures", cty.StringVal(pct+"%"))
 	}
 }
@@ -702,8 +742,8 @@ func neverTagged(n *yaml.Node) bool {
 	return false
 }
 
-// handlerKeys are what a handler may set besides its module. A notify only
-// finds a handler by its name, so listen changes nothing.
+// handlerKeys are what a handler may set besides its module. listen is read
+// where handlers are listed, for notifyTargets.
 var handlerKeys = map[string]bool{"name": true, "listen": true, "tags": true, "no_log": true}
 
 // gap is a default the step reads that some hosts' vars files don't set,
@@ -1263,10 +1303,10 @@ func sameForAnyUser(mod string, args map[string]*yaml.Node) bool {
 }
 
 // taskUser decides what a task's become_user means for its step. runAs is
-// true when the step is a command that runs as that user itself, with user;
-// otherwise the step converts as it is, or why says what's missing. As for a
-// play, become_user does nothing when become is plainly off, root is who
-// become runs as anyway, and some steps end the same for any user.
+// true when the step runs as that user itself, with user; otherwise the step
+// converts as it is, or why says what's missing. As for a play, become_user
+// does nothing when become is plainly off, root is who become runs as anyway,
+// and some steps end the same for any user.
 func (c *converter) taskUser(t map[string]*yaml.Node, mod string, args map[string]*yaml.Node, playBecome bool) (runAs bool, why string) {
 	user := scalar(t["become_user"])
 	b, set := yamlBool(t["become"])
@@ -1282,8 +1322,8 @@ func (c *converter) taskUser(t map[string]*yaml.Node, mod string, args map[strin
 		return false, "runs as " + user + " through become_user, and the PostgreSQL steps always run psql as postgres; set become_user: postgres if that's the user it means"
 	case modules[mod] == nil:
 		return false, "" // the module check after says more
-	case mod != "command" && mod != "shell":
-		return false, "runs as " + user + " through become_user, and only a command step can run as another user, with user; a " + mod + " task's step runs as the circuit's login, or as root under become. Set owner on the step, or log in as that user, and check the result"
+	case mod != "command" && mod != "shell" && mod != "pip" && mod != "gem" && mod != "git" && mod != "npm":
+		return false, "runs as " + user + " through become_user, and only command, pip, gem, git and npm steps can run as another user, with user; a " + mod + " task's step runs as the circuit's login, or as root under become. Set owner on the step, or log in as that user, and check the result"
 	// become comes from the play, or, in a role, from the play that runs it.
 	case !set && (c.role != nil || !playBecome):
 		where := "become is on elsewhere, such as in ansible.cfg; set become: true on the task or the play"
@@ -1650,8 +1690,8 @@ func (c *converter) task(body *hclwrite.Body, node *yaml.Node, playBecome bool, 
 			return
 		}
 	}
-	// A command step with user switches to it itself, which is all become
-	// does there.
+	// Command, pip, gem, git and npm steps with user switch to it themselves, which is
+	// all become does there.
 	if t["become"] != nil && c.role != nil && !runAs {
 		c.issue(body, name, node, "sets become, which in a circuit the ssh block decides for every step; take it off the task, and log in as root or set ssh_become")
 		return
@@ -1709,6 +1749,7 @@ func (c *converter) task(body *hclwrite.Body, node *yaml.Node, playBecome bool, 
 		in.csrs = c.csrs
 		in.keyFrom = c.keyFrom[node]
 		in.capTasks = c.capPaths[scalar(args["path"])]
+		in.winFormat = c.formatFor[node]
 		in.cronTasks = c.cronFiles[scalar(args["cron_file"])]
 		in.env = mergeEnv(c.playEnv, t["environment"])
 		steps, reason := m(in)
@@ -1982,16 +2023,15 @@ func (c *converter) task(body *hclwrite.Body, node *yaml.Node, playBecome bool, 
 	}
 	var notify []string
 	for _, n := range listOf(t["notify"]) {
-		h, ok := handlers[n]
+		ids, ok := c.notifyTargets(handlers, n)
 		if !ok {
 			c.issue(body, name, node, fmt.Sprintf("notifies %q, which could not be converted", n))
 			return
 		}
-		if c.notified != nil {
-			c.notified[n] = true
-		}
-		if h != "" {
-			notify = append(notify, "handler."+h)
+		for _, h := range ids {
+			if h != "" && !slices.Contains(notify, "handler."+h) {
+				notify = append(notify, "handler."+h)
+			}
 		}
 	}
 	if kind := c.block.kind; kind != "" {
@@ -2112,7 +2152,7 @@ func (c *converter) task(body *hclwrite.Body, node *yaml.Node, playBecome bool, 
 			s.notes = append(s.notes, "TODO(convert): only_if gates this command, and a command that already ran doesn't run again when only_if turns true again; give it creates or removes if it should.")
 		}
 		if runAs && c.role != nil {
-			s.notes = append(s.notes, "TODO(convert): this command runs as "+scalar(t["become_user"])+", as become_user had it. Switching to that user needs root, as Ansible's become did, so set ssh_become unless the login is that user.")
+			s.notes = append(s.notes, "TODO(convert): this "+mod+" step runs as "+scalar(t["become_user"])+", as become_user had it. Switching to that user needs root, as Ansible's become did, so set ssh_become unless the login is that user.")
 		}
 		if triggers != "" {
 			s.notes = append(s.notes, "TODO(convert): triggers runs this command when the step it reads changes, as Ansible's is changed does, and also on the first apply, as every new step does, where Ansible would skip it on a host already set up; check that's safe.")
@@ -2671,8 +2711,8 @@ var flushKeys = map[string]bool{"name": true, "meta": true, "ansible.builtin.met
 // flushHandlers converts meta: flush_handlers into a flush, which runs the
 // handlers notified above it there, as Ansible does, honouring its when.
 // It stays for review below a notifier that did, whose step the flush has
-// to follow, which also covers a notify of a handler that notifies another
-// or of a listen topic: neither converts.
+// to follow, which also covers a notify of a handler that notifies another,
+// which doesn't convert.
 func (c *converter) flushHandlers(cb *hclwrite.Body, t taskAt, reviewed bool, used map[string]int) {
 	task := mapping(t.node)
 	name := scalar(task["name"])
@@ -3004,4 +3044,59 @@ func (c *converter) varsFiles(n *yaml.Node) ([]*yaml.Node, string) {
 		out = append(out, doc.Content[0])
 	}
 	return out, ""
+}
+
+// listener is a handler listening on a topic: its name, and its Conn3x
+// handler, "" for one with nothing to run; converted is false for one that
+// stays for review.
+type listener struct {
+	name, id  string
+	converted bool
+}
+
+// listening records that the handler called name converted, as id, on each
+// topic it listens on.
+func (c *converter) listening(name, id string) {
+	for topic, ls := range c.listens {
+		for i := range ls {
+			if ls[i].name == name && !ls[i].converted {
+				ls[i].id, ls[i].converted = id, true
+			}
+		}
+		c.listens[topic] = ls
+	}
+}
+
+// notifyTargets is the Conn3x handlers a notify of n runs, as Ansible finds
+// them (search_handlers_by_notification in ansible/plugins/strategy): the
+// handler called n, then every handler that listens on n, once per name.
+// ok is false when nothing has that name or topic, or when a handler
+// listening on it stays for review. Each one found is marked notified, by
+// its own name, and the topic too.
+func (c *converter) notifyTargets(handlers map[string]string, n string) (ids []string, ok bool) {
+	var names []string
+	if h, found := handlers[n]; found {
+		ids, names = append(ids, h), append(names, n)
+	}
+	seen := map[string]bool{}
+	for _, l := range c.listens[n] {
+		if l.name != "" && seen[l.name] {
+			continue
+		}
+		seen[l.name] = true
+		if !l.converted {
+			return nil, false
+		}
+		ids, names = append(ids, l.id), append(names, l.name)
+	}
+	if len(names) == 0 {
+		return nil, false
+	}
+	if c.notified != nil {
+		c.notified[n] = true
+		for _, name := range names {
+			c.notified[name] = true
+		}
+	}
+	return ids, true
 }

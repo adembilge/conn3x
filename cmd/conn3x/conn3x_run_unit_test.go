@@ -29,19 +29,38 @@ func TestRunRefusesBeforeAnyHost(t *testing.T) {
 	}
 	inv := write("inventory.ini", "[web]\nweb1 ansible_host=127.0.0.1\n")
 	badInv := write("bad.ini", "[web]\nweb1 ansible_ssh_common_args='-o ProxyCommand=\"nc %h | tee\"'\n")
+	badPort := write("bad-port.ini", "[web]\nweb1 ansible_host=192.0.2.10 ansible_port=22o2\n")
+	badAliasPort := write("bad-ssh-port.ini", "[web]\nweb1 ansible_host=192.0.2.10 ansible_port=22 ansible_ssh_port=70000\n")
 	task := write("t.task.hcl", "task \"t\" {\n  param \"v\" {}\n  step \"s\" {\n    command {\n      command = \"true\"\n    }\n  }\n}\n")
 	plan := write("p.plan.hcl", "plan \"p\" {\n  param \"v\" {}\n  run \"a\" {\n    task  = \"t.task.hcl\"\n    hosts = \"all\"\n  }\n}\n")
+	noParams := write("noop.task.hcl", "task \"noop\" {\n  step \"s\" {\n    command {\n      command = \"true\"\n    }\n  }\n}\n")
 	notDir := write("file", "")
 	hostInv := write("single.ini", "app01 ansible_host=192.0.2.10\n")
+	emptyGroup := write("empty-group.ini", "[web]\n\n[db]\ndb1 ansible_host=192.0.2.20\n")
 	for want, o := range map[string]runOptions{
+		"host web1: ansible_port is \"22o2\", which isn't a port from 1 to 65535":      {inventory: badPort, port: 2222, args: "true", pattern: "all"},
+		"host web1: ansible_ssh_port is \"70000\", which isn't a port from 1 to 65535": {inventory: badAliasPort, args: "true", pattern: "all"},
+
+		"it's -m iptables_rule":                                           {inventory: inv, module: "iptables", pattern: "all"},
+		"it's -m block, with text in content":                             {inventory: inv, module: "blockinfile", pattern: "all"},
+		"it's -m repository, which takes the repository's signing key":    {inventory: inv, module: "apt_key", pattern: "all"},
+		"it's -m windows_registry_value, which sets one value under HKLM": {inventory: inv, module: "win_regedit", pattern: "all"},
+		"it's -m windows_update, with -m windows_reboot for any restart":  {inventory: inv, module: "win_updates", pattern: "all"},
+		"it's -m windows_scheduled_task for on-demand tasks, or a windows_scheduled_task step with a trigger block for schedules": {inventory: inv, module: "win_scheduled_task", pattern: "all"},
+
 		"did you mean \"web\"?":              {inventory: inv, args: "uptime", pattern: "wbe"},
 		"did you mean \"app01\"?":            {inventory: hostInv, args: "uptime", pattern: "app10"},
+		"group \"web\" in":                   {inventory: emptyGroup, args: "uptime", pattern: "web"},
 		"-i or -circuits is required":        {args: "uptime", pattern: "all"},
 		"give -i or -circuits, not both":     {inventory: inv, circuits: dir, args: "uptime", pattern: "all"},
 		"give -a with a command":             {inventory: inv, pattern: "all"},
 		"give one of -m, -task and -plan":    {inventory: inv, module: "service", task: task, pattern: "all"},
-		"-batch-size \"0\"":                  {inventory: inv, args: "uptime", batchSize: "0", pattern: "all"},
-		"-max-failures can't be negative":    {inventory: inv, args: "uptime", maxFailures: -1, pattern: "all"},
+		"-batch-size: \"0\" isn't":           {inventory: inv, args: "uptime", batchSize: "0", pattern: "all"},
+		"-batch-size: item 2: \"0\" isn't":   {inventory: inv, args: "uptime", batchSize: "1,0", pattern: "all"},
+		"-batch-size: item 2: \"\" isn't":    {inventory: inv, args: "uptime", batchSize: "1,,5", pattern: "all"},
+		"-batch-size: \"101%\" isn't":        {inventory: inv, args: "uptime", batchSize: "101%", pattern: "all"},
+		"-max-failures: \"-1\" isn't":        {inventory: inv, args: "uptime", maxFailures: "-1", pattern: "all"},
+		"-max-failures: \"101%\" isn't":      {inventory: inv, args: "uptime", maxFailures: "101%", pattern: "all"},
 		"plan p needs param v":               {inventory: inv, plan: plan, pattern: "all"},
 		"-a: \"v\" isn't NAME=VALUE":         {inventory: inv, plan: plan, args: "v", pattern: "all"},
 		"missing.plan.hcl":                   {inventory: inv, plan: filepath.Join(dir, "missing.plan.hcl"), pattern: "all"},
@@ -53,10 +72,9 @@ func TestRunRefusesBeforeAnyHost(t *testing.T) {
 		"conn3x run, it's -m facts":          {inventory: inv, module: "ansible.legacy.setup", pattern: "all"},
 		"-m service, with its own arguments": {inventory: inv, module: "ansible.builtin.service", args: "name=nginx", pattern: "all"},
 		"-m command, with its own arguments": {inventory: inv, module: "ansible.builtin.command", args: "uptime", pattern: "all"},
-		"\"community.general.apt\" isn't":    {inventory: inv, module: "community.general.apt", args: "name=htop", pattern: "all"},
+		"\"example.thing.apt\" isn't":        {inventory: inv, module: "example.thing.apt", args: "name=htop", pattern: "all"},
 		"did you mean \"package\"":           {inventory: inv, module: "pacakge", args: "name=htop", pattern: "all"},
 		"only runs in a circuit":             {inventory: inv, module: "eos_vlan", args: "vlan_id=10", pattern: "all"},
-		"service has no argument":            {inventory: inv, module: "service", args: "colour=red", pattern: "all"},
 		"isn't a number from 1 to 65535":     {inventory: "web1:ssh,", args: "true", pattern: "all"},
 		"has no user to log in as":           {inventory: inv, args: "true", pattern: "all"},
 		"did you mean \"name\"":              {inventory: inv, module: "package", args: "nme=htop", pattern: "all"},
@@ -64,6 +82,19 @@ func TestRunRefusesBeforeAnyHost(t *testing.T) {
 		"missing.ini":                        {inventory: filepath.Join(dir, "missing.ini"), args: "uptime", pattern: "all"},
 		"host web1: ansible_ssh_common_args": {inventory: badInv, args: "uptime", pattern: "all"},
 		"\"db\" matches no host":             {inventory: inv, args: "uptime", pattern: "db"},
+
+		"\"ansible.posix.sysctl\" is Ansible's name; in conn3x run, it's -m sysctl, with its own arguments":           {inventory: inv, module: "ansible.posix.sysctl", pattern: "all"},
+		"\"community.general.ufw\" is Ansible's name; in conn3x run, it's -m ufw, with its own arguments":             {inventory: inv, module: "community.general.ufw", pattern: "all"},
+		"\"community.general.apt\" is Ansible's name; in conn3x run, it's -m package":                                 {inventory: inv, module: "community.general.apt", pattern: "all"},
+		"\"ansible.windows.win_service\" is Ansible's name; in conn3x run, it's -m windows_service":                   {inventory: inv, module: "ansible.windows.win_service", pattern: "all"},
+		"\"community.mysql.mysql_user\" is Ansible's name; in conn3x run, it's -m mysql_user, with its own arguments": {inventory: inv, module: "community.mysql.mysql_user", pattern: "all"},
+
+		"service has no argument \"colour\"; it takes enabled, masked, name or state":      {inventory: inv, module: "service", args: "colour=red", pattern: "all"},
+		"-a: service has no argument \"only_if\"; it takes enabled, masked, name or state": {inventory: inv, module: "service", args: "only_if=true", pattern: "all"},
+		"-a: service has no argument \"onlyif\"; it takes enabled, masked, name or state":  {inventory: inv, module: "service", args: "onlyif=true", pattern: "all"},
+		"task t has no param \"zzz\"; it takes v":                                          {inventory: inv, task: task, args: "zzz=1", pattern: "all"},
+		"task noop takes no params":                                                        {inventory: inv, task: noParams, args: "zzz=1", pattern: "all"},
+		"plan p has no param \"zzz\"; it takes v":                                          {inventory: inv, plan: plan, args: "zzz=1", pattern: "all"},
 	} {
 		var out, errOut bytes.Buffer
 		if code := runRun(context.Background(), o, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), want) {
@@ -235,6 +266,14 @@ func TestRunFlagHint(t *testing.T) {
 		"ask-become-pass":  "conn3x run has no --ask-become-pass: it reads sudo's password from a file, with -become-password-file.",
 		"l":                "conn3x run has no -l: narrow the pattern itself, such as 'web:&eu'.",
 		"limit":            "conn3x run has no --limit: narrow the pattern itself, such as 'web:&eu'.",
+		"o":                "conn3x run has no -o, Ansible's one-line output: -json prints one JSON object per host, each on one line.",
+		"one-line":         "conn3x run has no --one-line, Ansible's one-line output: -json prints one JSON object per host, each on one line.",
+		"t":                "conn3x run has no -t, which saves Ansible's output to a file per host: -json prints one JSON object per host; redirect it to a file to keep it.",
+		"tree":             "conn3x run has no --tree, which saves Ansible's output to a file per host: -json prints one JSON object per host; redirect it to a file to keep it.",
+		"B":                "conn3x run has no -B, Ansible's background (async) mode: it waits for every host; -task-timeout fails a host that runs too long.",
+		"background":       "conn3x run has no --background, Ansible's background (async) mode: it waits for every host; -task-timeout fails a host that runs too long.",
+		"P":                "conn3x run has no -P, Ansible's poll interval for background tasks: it waits for every host; -task-timeout fails a host that runs too long.",
+		"poll":             "conn3x run has no --poll, Ansible's poll interval for background tasks: it waits for every host; -task-timeout fails a host that runs too long.",
 		"z":                "",
 	} {
 		if got := runFlagHint(name); got != want {

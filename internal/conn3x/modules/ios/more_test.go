@@ -89,3 +89,44 @@ func TestValidateHostname(t *testing.T) {
 		}
 	}
 }
+
+// Lines IOL-XE 26.02 printed on the lab (#1174).
+func TestCLIErrorsIOL26(t *testing.T) {
+	for out, want := range map[string]int{
+		"s1(config-if)#switchport mode trunk\nCommand rejected: An interface whose trunk encapsulation is \"Auto\" can not be configured to \"trunk\" mode.\n": 1,
+		"r1(config-server-tacacs)#key MyKey\n% Use 'show aaa common-criteria policy name aaa_default_policy' to view the default policy criteria\n":            0,
+		"r1(config)#tacacs-server key cisco1\n% Warning: Password/Key is a variant of cisco\n":                                                                 0,
+		"r1(config)#bogus\n% Invalid input detected at '^' marker.\n":                                                                                          1,
+	} {
+		if got := cliErrors(out); len(got) != want {
+			t.Errorf("%q: %q, want %d errors", out, got, want)
+		}
+	}
+}
+
+func TestNegateUsername(t *testing.T) {
+	for line, want := range map[string]string{
+		"username alice secret 9 $9$m0ju7uRLXPY3i.$NOHQ": "no username alice",
+		"username ops privilege 15 secret 9 $9$x":        "no username ops",
+		"enable secret 9 $9$CGA7":                        "no enable secret 9 $9$CGA7",
+		"no shutdown":                                    "shutdown",
+	} {
+		if got := negate(line); got != want {
+			t.Errorf("negate(%q) = %q, want %q", line, got, want)
+		}
+	}
+}
+
+// WithLines follows "no username alice" as IOS does: every line of the
+// account goes, and the no form isn't kept as config (#1802 review).
+func TestWithLinesRemovesUser(t *testing.T) {
+	have := "hostname r1\nusername alice privilege 15 secret 9 $9$abc\nusername alice autocommand show clock\nusername bob secret 9 $9$def\n"
+	c := Config{Lines: []string{"username alice privilege 15 secret 9 $9$abc"}}
+	cmds := c.RemoveCommands(have)
+	if !slices.Equal(cmds, []string{"no username alice"}) {
+		t.Fatalf("RemoveCommands = %q", cmds)
+	}
+	if got, want := WithLines(have, cmds), "hostname r1\nusername bob secret 9 $9$def\n"; got != want {
+		t.Errorf("WithLines = %q, want %q", got, want)
+	}
+}

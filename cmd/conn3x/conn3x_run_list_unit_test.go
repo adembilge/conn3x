@@ -27,6 +27,7 @@ func TestRunListHosts(t *testing.T) {
 	}
 	unsorted := write("unsorted.ini", "[web]\nweb[01:03].example.com\ndb-[a:c]\nweb0 ansible_host=192.0.2.9\n")
 	inv := write("inventory.ini", "[web]\nweb1 ansible_host=192.0.2.1\nweb2 ansible_host=192.0.2.2\nweb3 ansible_host=192.0.2.3\n[db]\ndb1 ansible_host=192.0.2.9\n")
+	ports := write("ports.ini", "[web]\nweb1 ansible_port=bad ansible_ssh_port=65535\nweb2 ansible_connection=local ansible_port=bad\n")
 	write("t.task.hcl", "task \"t\" {\n  step \"s\" {\n    command {\n      command = \"true\"\n    }\n  }\n}\n")
 	plan := write("p.plan.hcl", "plan \"p\" {\n  run \"app\" {\n    task  = \"t.task.hcl\"\n    hosts = \"web*:!web3\"\n  }\n  run \"data\" {\n    task  = \"t.task.hcl\"\n    hosts = \"db\"\n  }\n}\n")
 	circuits := filepath.Join(dir, "circuits")
@@ -52,6 +53,7 @@ func TestRunListHosts(t *testing.T) {
 		{"host list", runOptions{inventory: "192.0.2.1,192.0.2.2,", pattern: "all"}, "  hosts (2):\n    192.0.2.1\n    192.0.2.2\n"},
 		{"one host, trailing comma", runOptions{inventory: "192.0.2.1,", pattern: "all"}, "  hosts (1):\n    192.0.2.1\n"},
 		{"host list, pattern", runOptions{inventory: "web1, web2,,web1", pattern: "web2"}, "  hosts (1):\n    web2\n"},
+		{"ports by connection", runOptions{inventory: ports, pattern: "all", json: true}, "[\"web1\",\"web2\"]\n"},
 		{"inventory order", runOptions{inventory: unsorted, pattern: "all"}, "  hosts (7):\n    web01.example.com\n    web02.example.com\n    web03.example.com\n    db-a\n    db-b\n    db-c\n    web0\n"},
 		{"inventory order, pattern", runOptions{inventory: unsorted, pattern: "web0:db-b:web02.example.com"}, "  hosts (3):\n    web02.example.com\n    db-b\n    web0\n"},
 	} {
@@ -72,6 +74,22 @@ func TestRunListHosts(t *testing.T) {
 	}
 	if err := json.Unmarshal(out.Bytes(), &runs); err != nil || len(runs) != 2 || runs[0].Run != "app" || len(runs[0].Hosts) != 2 || runs[1].Hosts[0] != "db1" {
 		t.Errorf("plan, json: %v %+v:\n%s", err, runs, out.String())
+	}
+}
+
+func TestRunListHostsWarnsAboutUnknownInventoryKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hosts.yml")
+	if err := os.WriteFile(path, []byte("web:\n  hosts:\n    web1: {}\n  host: {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	o := runOptions{inventory: path, pattern: "web", json: true, listHosts: true}
+	if code := runRun(context.Background(), o, &out, &errOut); code != 0 || out.String() != "[\"web1\"]\n" {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), errOut.String())
+	}
+	want := "Warning: " + path + `: group "web" has key "host", which was skipped: a group takes hosts, vars and children; did you mean "hosts"?` + "\n"
+	if errOut.String() != want {
+		t.Errorf("stderr = %q, want %q", errOut.String(), want)
 	}
 }
 

@@ -13,7 +13,7 @@
 # and exits 1 if any rule is broken.
 param([Parameter(Mandatory, ValueFromRemainingArguments)][string[]]$Files)
 
-$readCommands = 'Get-Acl', 'Get-ADDomain', 'Get-ADGroup', 'Get-ADObject', 'Get-ADOrganizationalUnit', 'Get-ADUser', 'Get-CimInstance', 'Get-DnsClientServerAddress', 'Get-FileHash', 'Get-Item', 'Get-ItemProperty', 'Get-NetIPAddress', 'Get-NetRoute', 'Get-WindowsFeature', 'Get-WindowsOptionalFeature', 'Get-TimeZone',
+$readCommands = 'Get-Acl', 'Get-ADDomain', 'Get-CimClass', 'Get-DscResource', 'Test-WSMan', 'Get-Disk', 'Get-Partition', 'Get-Volume', 'Get-ADGroup', 'Get-ADObject', 'Get-ADOrganizationalUnit', 'Get-ADUser', 'Get-CimInstance', 'Get-DnsClientServerAddress', 'Get-FileHash', 'Get-Item', 'Get-ItemProperty', 'Get-NetIPAddress', 'Get-NetRoute', 'Get-WindowsFeature', 'Get-WindowsOptionalFeature', 'Get-TimeZone',
   'Get-LocalGroup', 'Get-LocalGroupMember', 'Get-LocalUser', 'Get-NetFirewallAddressFilter', 'Get-NetFirewallPortFilter', 'Get-NetFirewallRule', 'Get-NetFirewallProfile', 'Get-NetFirewallApplicationFilter', 'Get-NetFirewallServiceFilter', 'Get-NetConnectionProfile',
   'Get-NetTCPConnection', 'Get-ScheduledTask', 'Get-Service', 'Get-SmbShare', 'Get-SmbShareAccess', 'Get-DnsServerZone', 'Get-DnsServerResourceRecord', 'Import-Module', 'Select-Object', 'Sort-Object', 'Start-Sleep', 'Test-Path', 'Where-Object', 'ForEach-Object'
 # Start-Sleep only waits: read_pending_reboot.ps1 waits out Windows servicing.
@@ -22,19 +22,25 @@ $readCommands = 'Get-Acl', 'Get-ADDomain', 'Get-ADGroup', 'Get-ADObject', 'Get-A
 # lists the rules in force for the lockout check, and ExpandEnvironmentVariables only expands a
 # rule's program path to compare it with sshd's.
 # Get-WindowsOptionalFeature only reads DISM's list of features.
+# Get-Disk, Get-Partition and Get-Volume only list: read_volume.ps1 reads a data disk with them.
+# Get-DscResource and Get-CimClass list a DSC resource and its properties, and Test-WSMan
+# asks WinRM's listener who it is: read_dsc_resource.ps1 checks the DSC engine can be reached.
+# Invoke-DscResource is checked on its own below: a read may run Get or Test, never Set.
 # GetEnvironmentVariable only reads one, and read_choco_package.ps1 reads a .nuspec with an
 # XmlReader, whose settings prohibit a DTD and fetch nothing.
-$readImports = 'ActiveDirectory', 'CimCmdlets', 'DnsClient', 'NetConnection', 'Microsoft.PowerShell.LocalAccounts', 'NetSecurity', 'NetTCPIP', 'ScheduledTasks', 'ServerManager'
+$readImports = 'ActiveDirectory', 'CimCmdlets', 'DnsClient', 'NetConnection', 'Microsoft.PowerShell.LocalAccounts', 'NetSecurity', 'NetTCPIP', 'ScheduledTasks', 'ServerManager', 'Storage'
 # Types and methods together: a name alone would pass [IO.File]::Replace for
 # [BitConverter]'s text, or [IO.File]::Create for [SHA256]::Create.
 # DirectorySearcher only searches; read_ad_group.ps1 pages through a big
 # group's members with it, and sets its PageSize and Filter, as on any search
 # it makes. NTAccount only names an account: Translate asks LSA for its SID.
-$readStatic = 'BitConverter::GetBytes', 'BitConverter::ToString', 'BitConverter::ToUInt32', 'BitConverter::ToUInt64', 'Convert::ToBase64String',
+# X509Certificate2's file constructor reads a certificate's thumbprint: read_certificate.ps1
+# never passes it a .pfx or .p12, and asks for EphemeralKeySet, so no key is saved either way.
+$readStatic ='BitConverter::GetBytes', 'BitConverter::ToString', 'BitConverter::ToUInt32', 'BitConverter::ToUInt64', 'Convert::ToBase64String',
   'DirectoryServices.DirectorySearcher::new',
   'Environment::ExpandEnvironmentVariables', 'IO.File::ReadAllBytes', 'IO.Path::GetDirectoryName', 'Microsoft.Web.Administration.ServerManager::new', 'Reflection.Assembly::Load',
-  'Security.Cryptography.SHA256::Create', 'Security.Principal.NTAccount::new', 'Security.Principal.SecurityIdentifier::new', 'Security.Principal.WindowsIdentity::GetCurrent',
-  'string::Join', 'Conn3xLsaRead::Accounts', 'Environment::GetEnvironmentVariable', 'Xml.XmlReader::Create'
+  'Security.Cryptography.SHA256::Create', 'Security.Cryptography.X509Certificates.X509Certificate2::new','Security.Principal.NTAccount::new', 'Security.Principal.SecurityIdentifier::new', 'Security.Principal.WindowsIdentity::GetCurrent',
+  'string::Join', 'Conn3xLsaRead::Accounts', 'Conn3xAuditRead::Query', 'Conn3xAuditRead::SubCategories', 'Environment::GetEnvironmentVariable', 'Xml.XmlReader::Create'
 $readInstance = 'Close', 'ComputeHash', 'CreateUpdateSearcher', 'Dispose', 'FindAll', 'Search', 'GetAccessRules', 'GetBytes', 'GetOwner', 'GetType', 'GetValue', 'GetValueKind', 'Invoke', 'InvokeMember', 'IsInRole', 'OpenSubKey',
   'Replace', 'ToLowerInvariant', 'ToString', 'Translate', 'ReadToFollowing', 'ReadElementContentAsString'
 # Cmdlets that treat a positional argument as a -Path, with their usual aliases.
@@ -42,10 +48,11 @@ $pathCommands = 'Add-Content', 'Clear-Content', 'Clear-Item', 'Copy-Item', 'Get-
   'Move-Item', 'Remove-Item', 'Rename-Item', 'Resolve-Path', 'Set-Acl', 'Set-Content', 'Set-Item', 'Set-ItemProperty', 'Set-Location', 'Test-Path',
   'ac', 'cat', 'cd', 'copy', 'cp', 'del', 'dir', 'gc', 'gci', 'gi', 'gp', 'ii', 'ls', 'move', 'mv', 'rd', 'ren', 'ri', 'rm', 'rni', 'rvpa', 'sc', 'si', 'sl', 'sp', 'type'
 $bannedText = 'Win32_Product'
-# The one type a read script may compile: read_user_right.ps1's, which opens
-# the LSA policy for lookups only (0x801, a literal) and lists who holds a
-# right. It's pinned as text, not a hash, so a change to it is a diff here.
-# Windows PowerShell 5.1 compiles it with csc.exe, through temporary files.
+# The two types a read script may compile, each in its own script. Each is
+# pinned as text, not a hash, so a change to it is a diff here. Windows
+# PowerShell 5.1 compiles them with csc.exe, through temporary files.
+# read_user_right.ps1's opens the LSA policy for lookups only (0x801, a
+# literal) and lists who holds a right.
 $lsaReadType = @'
 using System;
 using System.Runtime.InteropServices;
@@ -147,6 +154,192 @@ public static class Conn3xLsaRead
     }
 }
 '@
+# read_audit_policy.ps1's queries a subcategory's flags and lists the
+# subcategories' names; it has no way to set them, and enables
+# SeSecurityPrivilege in its own process's token only.
+$auditReadType = @'
+using System;
+using System.Runtime.InteropServices;
+
+// Reads advanced audit policy through advapi32's audit API, whose flags are
+// the same in every language. It can query a subcategory and list their
+// names, and has no way to set one. The only thing it changes is this
+// process's own token: the query needs SeSecurityPrivilege, which an
+// administrator holds but doesn't have enabled.
+public static class Conn3xAuditRead
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct AuditPolicyInformation
+    {
+        public Guid AuditSubCategoryGuid;
+        public uint AuditingInformation;
+        public Guid AuditCategoryGuid;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Luid
+    {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct TokenPrivileges
+    {
+        public uint PrivilegeCount;
+        public Luid Luid;
+        public uint Attributes;
+    }
+
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool LookupPrivilegeValue(string system, string name, out Luid luid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TokenPrivileges state, uint length, IntPtr previous, IntPtr returnLength);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    static extern bool AuditQuerySystemPolicy(ref Guid subCategory, uint count, out IntPtr policy);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    static extern bool AuditEnumerateSubCategories(IntPtr category, [MarshalAs(UnmanagedType.U1)] bool all, out IntPtr subCategories, out uint count);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    static extern bool AuditLookupSubCategoryNameW(ref Guid subCategory, out IntPtr name);
+
+    [DllImport("advapi32.dll")]
+    static extern void AuditFree(IntPtr buffer);
+
+    // Enables SeSecurityPrivilege in this process's token, if it holds it.
+    // TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, SE_PRIVILEGE_ENABLED.
+    static void EnableSecurityPrivilege()
+    {
+        IntPtr token;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x28, out token))
+        {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+        try
+        {
+            TokenPrivileges p = new TokenPrivileges();
+            p.PrivilegeCount = 1;
+            p.Attributes = 0x2;
+            if (!LookupPrivilegeValue(null, "SeSecurityPrivilege", out p.Luid) || !AdjustTokenPrivileges(token, false, ref p, 0, IntPtr.Zero, IntPtr.Zero))
+            {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            }
+        }
+        finally
+        {
+            CloseHandle(token);
+        }
+    }
+
+    // The subcategory's AuditingInformation: 1 audits successes, 2 failures.
+    public static uint Query(string subCategory)
+    {
+        EnableSecurityPrivilege();
+        Guid guid = new Guid(subCategory);
+        IntPtr buffer;
+        if (!AuditQuerySystemPolicy(ref guid, 1, out buffer))
+        {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+        try
+        {
+            AuditPolicyInformation info = (AuditPolicyInformation)Marshal.PtrToStructure(buffer, typeof(AuditPolicyInformation));
+            if (info.AuditSubCategoryGuid != guid)
+            {
+                throw new InvalidOperationException("the audit API answered for " + info.AuditSubCategoryGuid + ", not " + guid);
+            }
+            return info.AuditingInformation;
+        }
+        finally
+        {
+            AuditFree(buffer);
+        }
+    }
+
+    // Every subcategory on this computer, as "{GUID}<tab>name", the name in
+    // the host's language.
+    public static string[] SubCategories()
+    {
+        IntPtr buffer;
+        uint count;
+        if (!AuditEnumerateSubCategories(IntPtr.Zero, true, out buffer, out count))
+        {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+        try
+        {
+            string[] names = new string[count];
+            int size = Marshal.SizeOf(typeof(Guid));
+            for (int i = 0; i < count; i++)
+            {
+                Guid guid = (Guid)Marshal.PtrToStructure(new IntPtr(buffer.ToInt64() + i * size), typeof(Guid));
+                IntPtr name;
+                if (!AuditLookupSubCategoryNameW(ref guid, out name))
+                {
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                }
+                try
+                {
+                    names[i] = guid.ToString("B") + "\t" + Marshal.PtrToStringUni(name);
+                }
+                finally
+                {
+                    AuditFree(name);
+                }
+            }
+            return names;
+        }
+        finally
+        {
+            AuditFree(buffer);
+        }
+    }
+}
+'@
+
+# read_security_policy.ps1 alone may run secedit.exe, make and delete a
+# folder, and set that folder's DACL, so it is pinned whole, as text: it
+# exports the policy into a new folder for SYSTEM and Administrators alone,
+# under the Windows folder, and deletes it. A change to it is a diff here.
+$secpolRead = @'
+param($A)
+# Copyright (c) The Conn3x Authors
+# SPDX-License-Identifier: MPL-2.0
+# No cmdlet reads the security policy, so secedit exports it to a file. The
+# file goes in a new folder under the Windows folder, where only
+# administrators can make one, created with a DACL for SYSTEM and
+# Administrators alone, so no other user can read it or swap it, and the
+# folder is deleted however the export ends. scripts/ps-rules.ps1 pins this
+# whole script: any change to it there or here fails the rules.
+$dir = $env:SystemRoot + '\Conn3x-secpol-' + [guid]::NewGuid().ToString('N')
+$sec = [Security.AccessControl.DirectorySecurity]::new()
+$sec.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+$null = [IO.Directory]::CreateDirectory($dir, $sec)
+try {
+  $out = secedit.exe /export /cfg ($dir + '\policy.inf') /areas SECURITYPOLICY /log ($dir + '\policy.log') /quiet
+  if ($LASTEXITCODE -ne 0) { throw ('secedit /export exited with ' + $LASTEXITCODE + ': ' + ($out -join ' ')) }
+  [Convert]::ToBase64String([IO.File]::ReadAllBytes($dir + '\policy.inf'))
+} finally {
+  [IO.Directory]::Delete($dir, $true)
+}
+'@
+$secpolStatic = 'guid::NewGuid', 'Security.AccessControl.DirectorySecurity::new', 'IO.Directory::CreateDirectory', 'IO.Directory::Delete'
+$secpolInstance = 'SetSecurityDescriptorSddlForm'
 
 $failed = 0
 function Report($file, $ast, $why) {
@@ -158,6 +351,10 @@ foreach ($file in $Files) {
   $tree = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $file), [ref]$null, [ref]$errors)
   foreach ($e in $errors) { Write-Output "$($file): parse error: $($e.Message)"; $failed++ }
   $isRead = (Split-Path -Leaf $file) -like 'read_*'
+  $isSecpol = (Split-Path -Leaf $file) -eq 'read_security_policy.ps1'
+  if ($isSecpol -and ((Get-Content -LiteralPath $file -Raw) -replace "`r", '').TrimEnd() -cne ($secpolRead -replace "`r", '').TrimEnd()) {
+    Report $file $tree 'read_security_policy.ps1 must match the copy pinned in ps-rules.ps1'
+  }
   # Both load a DLL as the script is parsed, before any rule below could matter.
   # pwsh 7 no longer parses #Requires -Assemblies, which 5.1 on the host still
   # honours, so it's matched as text.
@@ -205,16 +402,37 @@ foreach ($file in $Files) {
             if (-not $whatIf) { Report $file $a 'a read script may run Install-WindowsFeature only with -WhatIf' }
           }
           elseif ($name -eq 'Add-Type') {
-            # Only read_user_right.ps1, and only the pinned type, as the one argument.
+            # Only read_user_right.ps1 and read_audit_policy.ps1, each with its pinned type as the one argument.
+            $pinned = @{ 'read_user_right.ps1' = $lsaReadType; 'read_audit_policy.ps1' = $auditReadType }[(Split-Path -Leaf $file)]
             $rest = @($a.CommandElements | Select-Object -Skip 1)
-            $ok = (Split-Path -Leaf $file) -eq 'read_user_right.ps1' -and $rest.Count -eq 2 -and $rest[0].Extent.Text -ceq '-TypeDefinition' -and
-              $rest[1] -is [Management.Automation.Language.StringConstantExpressionAst] -and ($rest[1].Value -replace "`r", '') -ceq ($lsaReadType -replace "`r", '')
-            if (-not $ok) { Report $file $a 'a read script may use Add-Type only in read_user_right.ps1, as -TypeDefinition with the type pinned in ps-rules.ps1' }
+            $ok = $pinned -and $rest.Count -eq 2 -and $rest[0].Extent.Text -ceq '-TypeDefinition' -and
+              $rest[1] -is [Management.Automation.Language.StringConstantExpressionAst] -and ($rest[1].Value -replace "`r", '') -ceq ($pinned -replace "`r", '')
+            if (-not $ok) { Report $file $a 'a read script may use Add-Type only in read_user_right.ps1 or read_audit_policy.ps1, as -TypeDefinition with the type pinned in ps-rules.ps1' }
           }
           elseif ($name -eq 'New-Object') {
             # Only Windows Update's session, whose searcher reads and changes nothing.
             $parts = @($a.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.Extent.Text })
             if (($parts -join ' ') -ne '-ComObject Microsoft.Update.Session') { Report $file $a 'a read script may use New-Object only as New-Object -ComObject Microsoft.Update.Session' }
+          }
+          elseif ($name -eq 'Invoke-DscResource') {
+            # Only these parameters, each written out with its value, so no
+            # splatting, nothing positional, and one -Method: Get or Test.
+            $els = @($a.CommandElements | Select-Object -Skip 1)
+            $method = $null
+            $ok = $true
+            for ($i = 0; $i -lt $els.Count; $i++) {
+              $e = $els[$i]
+              if ($e -isnot [Management.Automation.Language.CommandParameterAst] -or $e.ParameterName -notin 'Name', 'ModuleName', 'Method', 'Property', 'ErrorAction') { $ok = $false; continue }
+              $arg = $e.Argument
+              if (-not $arg -and $i + 1 -lt $els.Count) { $i++; $arg = $els[$i] }
+              if ($e.ParameterName -eq 'Method') { $ok = $ok -and -not $method; $method = $arg }
+            }
+            if (-not $ok -or $method -isnot [Management.Automation.Language.StringConstantExpressionAst] -or $method.Value -notin 'Get', 'Test') {
+              Report $file $a 'a read script may run Invoke-DscResource only with -Method Get or -Method Test, and only -Name, -ModuleName, -Property and -ErrorAction besides'
+            }
+          }
+          elseif ($name -eq 'secedit.exe') {
+            if (-not $isSecpol) { Report $file $a 'a read script may run secedit.exe only in read_security_policy.ps1, which ps-rules.ps1 pins' }
           }
           elseif ($name -notin $readCommands) { Report $file $a "$name isn't on the list of read commands" }
           elseif ($name -eq 'Import-Module') {
@@ -233,11 +451,17 @@ foreach ($file in $Files) {
           $who = $a.Expression.Extent.Text
           if ($a.Static) {
             $type = if ($a.Expression -is [Management.Automation.Language.TypeExpressionAst]) { $a.Expression.TypeName.FullName } else { $who }
-            if ("${type}::$m" -notin $readStatic) { Report $file $a "${type}::$m isn't on the list for read scripts" }
+            if ("${type}::$m" -in $secpolStatic) {
+              if (-not $isSecpol) { Report $file $a "${type}::$m is only for read_security_policy.ps1, which ps-rules.ps1 pins" }
+            }
+            elseif ("${type}::$m" -notin $readStatic) { Report $file $a "${type}::$m isn't on the list for read scripts" }
             # Loading an assembly runs its initialisers: only the IIS one, by its full name.
             elseif ("${type}::$m" -eq 'Reflection.Assembly::Load' -and ($a.Arguments.Count -ne 1 -or $a.Arguments[0].Extent.Text -cne "'Microsoft.Web.Administration, Version=7.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35'")) { Report $file $a 'a read script may load only Microsoft.Web.Administration, by its full name' }
             # Opened any other way, a ServerManager can commit changes to IIS.
             elseif ("${type}::$m" -eq 'Microsoft.Web.Administration.ServerManager::new' -and ($a.Arguments.Count -ne 2 -or $a.Arguments[0].Extent.Text -ine '$true')) { Report $file $a 'ServerManager in a read script must be opened read-only, with $true first' }
+          }
+          elseif ($m -in $secpolInstance) {
+            if (-not $isSecpol) { Report $file $a "method $m is only for read_security_policy.ps1, which ps-rules.ps1 pins" }
           }
           elseif ($m -notin $readInstance) { Report $file $a "method $m isn't on the list for read scripts" }
           # FileInfo has a Replace, and a registry key opens for writing.

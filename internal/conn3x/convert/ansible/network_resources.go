@@ -146,6 +146,30 @@ func networkHostname(platform string) func(*input) ([]step, string) {
 	}
 }
 
+// iosBanner converts ios_banner into an ios_banner step: banner becomes
+// type and text carries over. multiline_delimiter only changes how the
+// banner is typed, and Conn3x picks its own. state: absent stays, since
+// removing a banner is deleting its step with on_remove = "delete".
+func iosBanner(in *input) ([]step, string) {
+	in.ignore("multiline_delimiter")
+	if st := in.str("state"); st != "" && st != "present" {
+		return nil, "sets state: " + st + "; to take a banner off, delete its ios_banner step with on_remove = \"delete\""
+	}
+	typ, text := in.str("banner"), in.str("text")
+	if in.problem != "" {
+		return nil, in.problem
+	}
+	if typ == "" || text == "" {
+		return nil, "has no banner or no text"
+	}
+	if !strings.Contains(typ+text, "${") {
+		if err := (ios.Banner{Type: typ, Text: text}).Validate(); err != nil {
+			return nil, "sets a banner the ios_banner step refuses: " + err.Error()
+		}
+	}
+	return one("ios_banner", []attr{s("type", typ), s("text", text)})
+}
+
 // hostnameRules are each platform's hostname step's own check, so a name
 // the step would refuse stays for review instead of failing validate.
 var hostnameRules = map[string]func(string) error{
@@ -280,10 +304,11 @@ func networkInterfaces(platform string) func(*input) ([]step, string) {
 }
 
 // iosL2Interfaces converts ios_l2_interfaces into ios_interface's switchport
-// settings, a step per interface: mode access or trunk and access.vlan. A
-// trunk's allowed_vlans stays for review, since merged adds to the list and
-// the step owns all of it; so do a native VLAN, an encapsulation, a voice
-// VLAN and the other switchport settings.
+// settings, a step per interface: mode access or trunk, access.vlan and
+// trunk.encapsulation dot1q. A trunk's allowed_vlans stays for review under
+// merged, since merged adds to the list and the step owns all of it; so do a
+// native VLAN, an ISL or negotiated encapsulation, a voice VLAN and the other
+// switchport settings.
 func iosL2Interfaces(in *input) ([]step, string) {
 	if reason := resourceState(in, true); reason != "" {
 		return nil, reason
@@ -325,8 +350,16 @@ func iosL2Interfaces(in *input) ([]step, string) {
 		}
 		if t := item["trunk"]; t != nil {
 			trunk := mapping(t)
-			if extra := unknownKeys(trunk, "allowed_vlans"); extra != "" {
+			if extra := unknownKeys(trunk, "allowed_vlans", "encapsulation"); extra != "" {
 				return nil, "sets trunk " + extra + " on " + name + ", which an ios_interface step doesn't take"
+			}
+			if trunk["encapsulation"] != nil {
+				e, _ := itemValue(in, trunk, "encapsulation")
+				if e != "dot1q" {
+					return nil, fmt.Sprintf("sets trunk encapsulation %s on %s; an ios_interface step takes dot1q", e, name)
+				}
+				want.Encapsulation = e
+				attrs = append(attrs, s("encapsulation", e))
 			}
 			if trunk["allowed_vlans"] != nil {
 				if addsToLists(in) {

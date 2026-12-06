@@ -1,0 +1,26 @@
+circuit "rollback" {
+  hosts = { box = "127.0.0.1" }
+
+  ssh {
+    port             = {{.Port}}
+    user             = "root"
+    private_key_file = "{{.KeyFile}}"
+    known_hosts_file = "{{.KnownHosts}}"
+  }
+
+  step "conf" {
+    line {
+      path   = "/etc/rollback.conf"
+      line   = "b=2"
+      backup = true
+    }
+  }
+
+  step "whole" {
+    file {
+      path    = "/etc/rollback-file.conf"
+      content = "new\n"
+      backup  = true
+    }
+  }
+}

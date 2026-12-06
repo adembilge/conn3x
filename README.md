@@ -72,7 +72,7 @@ To take a release only once it has been out for a week, use `conn3xorg/tap/conn3
 Or download a release:
 
 ```sh
-VERSION=0.51.0 OS=linux ARCH=amd64   # or darwin / arm64
+VERSION=0.53.0 OS=linux ARCH=amd64   # or darwin / arm64
 curl -fsSLO "https://github.com/conn3xorg/conn3x/releases/download/v${VERSION}/conn3x_${VERSION}_${OS}_${ARCH}.tar.gz"
 tar -xzf "conn3x_${VERSION}_${OS}_${ARCH}.tar.gz" conn3x && sudo install conn3x /usr/local/bin/
 ```
@@ -89,7 +89,7 @@ scoop install conn3x/conn3x
 Or take the zip, which holds `conn3x.exe`, and put it somewhere on your `PATH`:
 
 ```powershell
-$v = "0.51.0"
+$v = "0.53.0"
 Invoke-WebRequest "https://github.com/conn3xorg/conn3x/releases/download/v$v/conn3x_${v}_windows_amd64.zip" -OutFile conn3x.zip
 Expand-Archive conn3x.zip -DestinationPath conn3x
 ```
@@ -192,8 +192,8 @@ container, in about five.
 - **Reaches Windows Server too, in preview.** Files, access rules, the registry,
   services, users and groups, firewall rules, MSI packages, scheduled tasks, IIS,
   Windows Update, and Active Directory forests, child domains and new trees with their
-  OUs, groups and users, on Windows Server 2022 and 2025, over OpenSSH. 33 of its 38
-  modules are out of experimental, and 21 take `import`, so a server you already run is adopted
+  OUs, groups and users, on Windows Server 2022 and 2025, over OpenSSH. All 38 of its
+  modules are out of experimental, and 32 take `import`, so a server you already run is adopted
   rather than set up again.
 - **Starts on network devices, experimentally.** Arista EOS, Cisco IOS XE and classic
   IOS, Juniper Junos and VyOS steps configure a switch or router over its own CLI. Every
@@ -221,6 +221,26 @@ container, in about five.
 - **Leaves nothing on your servers.** No Python, no agent. Conn3x connects over SSH,
   checks the host key every time, and runs plain shell commands, as root or through sudo.
 
+## Use with pre-commit
+
+If your team uses [pre-commit](https://pre-commit.com), it can run `conn3x fmt` and `conn3x lint`
+before each commit. The hooks use the `conn3x` on your `PATH`, so [install Conn3x](#install) first.
+Add this to `.pre-commit-config.yaml`, with `rev` set to a release tag that includes the hooks, then
+run `pre-commit install`:
+
+```yaml
+repos:
+  - repo: https://github.com/conn3xorg/conn3x
+    rev: v0.53.0 # the first release with the hooks; any later tag works
+    hooks:
+      - id: conn3x-fmt
+      - id: conn3x-lint
+```
+
+`conn3x-fmt` rewrites the staged files it formats, and pre-commit then fails the commit so you can
+stage the result. `conn3x-lint` runs from the repository root whenever a matching file is staged, and
+fails on errors.
+
 ## How it compares
 
 | | Terraform or OpenTofu, plus Ansible | Conn3x |
@@ -236,8 +256,8 @@ It's early. Conn3x configures Rocky, RHEL, AlmaLinux, Fedora, Debian and Ubuntu 
 and every change is tested on Rocky Linux 10, Fedora 45, Ubuntu 24.04 and Debian 13.
 Windows Server 2022 and 2025 are in preview, with tested Azure examples for one server,
 a small domain, a whole Active Directory lab, and a domain controller with up to five
-IIS servers. 33 of the 38 Windows modules, Active Directory and `windows_update` included,
-are out of experimental; the five added in v0.20.0 are still experimental. Arista EOS, Cisco IOS XE and IOS, Juniper Junos and VyOS devices are experimental.
+IIS servers. All 38 Windows modules, Active Directory and `windows_update` included,
+are out of experimental. Arista EOS, Cisco IOS XE and IOS, Juniper Junos and VyOS devices are experimental.
 Windows at scale is the work now, then more network devices.
 See the [roadmap](ROADMAP.md).
 

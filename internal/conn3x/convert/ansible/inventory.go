@@ -6,6 +6,7 @@ package ansible
 import (
 	"bufio"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -18,20 +19,25 @@ import (
 	shellwords "github.com/mattn/go-shellwords"
 	"golang.org/x/text/unicode/norm"
 	"gopkg.in/yaml.v3"
+
+	"github.com/opentofu/opentofu/internal/didyoumean"
 )
 
 // Inventory is an Ansible inventory: hosts, the groups they're in, and the
 // variables set on each.
 type Inventory struct {
+	// Warnings lists ignored YAML group keys with their source paths.
+	Warnings []string
+
 	hostVars map[string]map[string]string
 	groups   map[string]*groupDef
 	// dirGroupVars and dirHostVars are what group_vars/ and host_vars/
 	// beside the inventory set, which outrank the inventory file's own.
 	dirGroupVars map[string]map[string]string
 	dirHostVars  map[string]map[string]string
-	order        []string // hosts in the order the file first names them
-	vaultFiles   []string // group_vars and host_vars files encrypted whole, left unread
-	vaultPass    []byte   // decrypts Ansible Vault data, when set
+	order        []string      // hosts in the order the file first names them
+	vaultFiles   []string      // group_vars and host_vars files encrypted whole, left unread
+	vault        []VaultSecret // decrypt Ansible Vault data, when any are set
 }
 
 type groupDef struct {
@@ -60,11 +66,21 @@ func ReadInventory(path string) (*Inventory, error) {
 // inline !vault values, are decrypted with it rather than left unset.
 // A wrong password is an error that names the file (#1641).
 func ReadInventoryWithVaultPassword(path string, password []byte) (*Inventory, error) {
+	var secrets []VaultSecret
+	if password != nil {
+		secrets = []VaultSecret{{Label: "default", Password: password}}
+	}
+	return ReadInventoryWithVaultSecrets(path, secrets)
+}
+
+// ReadInventoryWithVaultSecrets is ReadInventoryWithVaultPassword with any
+// number of passwords, tried in order as DecryptVaultWith does (#1847).
+func ReadInventoryWithVaultSecrets(path string, secrets []VaultSecret) (*Inventory, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	inv := &Inventory{hostVars: map[string]map[string]string{}, groups: map[string]*groupDef{}, vaultPass: password}
+	inv := &Inventory{hostVars: map[string]map[string]string{}, groups: map[string]*groupDef{}, vault: secrets}
 	dir := filepath.Dir(path)
 	if info.IsDir() {
 		dir = path
@@ -146,10 +162,10 @@ func (inv *Inventory) readFile(path string) error {
 	}
 	if isVault(src) {
 		// Ansible reads an inventory file encrypted whole, given the password.
-		if inv.vaultPass == nil {
-			return fmt.Errorf("%s is encrypted with Ansible Vault; give its password with -vault-password-file", path)
+		if len(inv.vault) == 0 {
+			return fmt.Errorf("%s is encrypted with Ansible Vault; give its password with -vault-password-file or -vault-id", path)
 		}
-		if src, err = DecryptVault(src, inv.vaultPass); err != nil {
+		if src, err = DecryptVaultWith(src, inv.vault); err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
 	}
@@ -170,7 +186,13 @@ func (inv *Inventory) readFile(path string) error {
 			(err == nil || !startsYAMLMapping(src)) {
 			err = inv.readINI(string(src))
 		} else if err == nil && len(doc.Content) != 0 {
+			firstWarning := len(inv.Warnings)
 			err = inv.readYAML(doc.Content[0])
+			warnings := inv.Warnings[firstWarning:]
+			slices.Sort(warnings)
+			for i := range warnings {
+				warnings[i] = path + ": " + warnings[i]
+			}
 		}
 	default:
 		err = inv.readINI(string(src))
@@ -246,11 +268,11 @@ func (inv *Inventory) readVarsDir(dir string) (map[string]map[string]string, err
 			return err
 		}
 		if isVault(src) {
-			if inv.vaultPass == nil {
+			if len(inv.vault) == 0 {
 				inv.vaultFiles = append(inv.vaultFiles, path)
 				return nil
 			}
-			if src, err = DecryptVault(src, inv.vaultPass); err != nil {
+			if src, err = DecryptVaultWith(src, inv.vault); err != nil {
 				return fmt.Errorf("%s: %w", path, err)
 			}
 		}
@@ -302,7 +324,7 @@ func isVault(src []byte) bool { return strings.HasPrefix(string(src), "$ANSIBLE_
 // parse is the converter's parse, but with a vault password it decrypts
 // each inline !vault value first, where parse would leave vaultMark.
 func (inv *Inventory) parse(src []byte, doc *yaml.Node) error {
-	if inv.vaultPass == nil {
+	if len(inv.vault) == 0 {
 		return parse(src, doc)
 	}
 	if err := yaml.Unmarshal(src, doc); err != nil {
@@ -316,7 +338,7 @@ func (inv *Inventory) parse(src []byte, doc *yaml.Node) error {
 
 func (inv *Inventory) decryptInline(n *yaml.Node) error {
 	if n.Kind == yaml.ScalarNode && strings.HasPrefix(n.Tag, "!vault") {
-		plain, err := DecryptVault([]byte(n.Value), inv.vaultPass)
+		plain, err := DecryptVaultWith([]byte(n.Value), inv.vault)
 		if err != nil {
 			return fmt.Errorf("line %d: !vault value: %w", n.Line, err)
 		}
@@ -495,6 +517,7 @@ func expandRange(pattern string) ([]string, error) {
 func isLetter(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
 
 var iniSectionHeader = regexp.MustCompile(`^\[([^:\]\s]+)(?::(\w+))?\]\s*(?:#.*)?$`)
+var iniChildName = regexp.MustCompile(`^([^:\]\s]+)\s*(?:#.*)?$`)
 
 func (inv *Inventory) readINI(src string) error {
 	section, kind := "ungrouped", ""
@@ -516,19 +539,24 @@ func (inv *Inventory) readINI(src string) error {
 		}
 		if header := iniSectionHeader.FindStringSubmatch(line); header != nil {
 			section, kind = header[1], header[2]
+			// As Ansible's ini plugin reads it, [name:hosts] is [name].
+			if kind == "hosts" {
+				kind = ""
+			}
 			inv.group(section)
 			switch kind {
 			case "", "children":
 				defined[section] = true
 			case "vars":
 				refs = append(refs, groupRef{n, section, fmt.Sprintf("[%s:vars] is for group %q, which the file doesn't define", section, section)})
+			default:
+				return fmt.Errorf("line %d: [%s:%s] has unknown kind %q: a section is [name], [name:hosts], [name:vars] or [name:children]", n, section, kind, kind)
 			}
 			continue
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			return fmt.Errorf("line %d: %q isn't a section header: a group name can't hold spaces, %q or %q", n, line, ":", "]")
 		}
-		fields := strings.Fields(line)
 		switch kind {
 		case "vars":
 			k, v, ok := strings.Cut(line, "=")
@@ -537,9 +565,13 @@ func (inv *Inventory) readINI(src string) error {
 			}
 			inv.group(section).vars[strings.TrimSpace(k)] = unquote(strings.TrimSpace(v))
 		case "children":
-			inv.group(section).children = append(inv.group(section).children, fields[0])
-			inv.group(fields[0])
-			refs = append(refs, groupRef{n, fields[0], fmt.Sprintf("[%s:children] names group %q, which the file doesn't define", section, fields[0])})
+			matches := iniChildName.FindStringSubmatch(line)
+			if matches == nil {
+				return fmt.Errorf("line %d: [%s:children] takes one group name a line, not %q", n, section, line)
+			}
+			inv.group(section).children = append(inv.group(section).children, matches[1])
+			inv.group(matches[1])
+			refs = append(refs, groupRef{n, matches[1], fmt.Sprintf("[%s:children] names group %q, which the file doesn't define", section, matches[1])})
 		case "":
 			// A host line splits as a shell would, as Ansible's shlex does,
 			// so a quoted value keeps its spaces:
@@ -556,6 +588,9 @@ func (inv *Inventory) readINI(src string) error {
 			}
 			if strings.HasSuffix(strings.TrimSpace(fields[0]), ":") {
 				return fmt.Errorf("line %d: invalid host pattern %q supplied, ending in ':' is not allowed, this character is reserved to provide a port", n, fields[0])
+			}
+			if fields[0] == "---" {
+				return fmt.Errorf("line %d: invalid host pattern %q supplied, --- is normally a sign this is a YAML file", n, fields[0])
 			}
 			vars := map[string]string{}
 			for _, kv := range fields[1:] {
@@ -583,7 +618,16 @@ func (inv *Inventory) readINI(src string) error {
 	return nil
 }
 
-func unquote(s string) string { return strings.Trim(s, `"'`) }
+func unquote(s string) string {
+	length := len(s)
+	if length < 2 {
+		return s
+	}
+	if first, last := s[0], s[length-1]; first == last && (first == '\'' || first == '"') {
+		return s[1 : length-1]
+	}
+	return s
+}
 
 func (inv *Inventory) readYAML(root *yaml.Node) error {
 	m := mapping(root)
@@ -604,6 +648,17 @@ func (inv *Inventory) readYAML(root *yaml.Node) error {
 func (inv *Inventory) yamlGroup(name string, node *yaml.Node) error {
 	g := inv.group(name)
 	m := mapping(node)
+	keys := []string{"hosts", "vars", "children"}
+	for _, key := range slices.Sorted(maps.Keys(m)) {
+		if slices.Contains(keys, key) {
+			continue
+		}
+		warning := fmt.Sprintf("group %q has key %q, which was skipped: a group takes hosts, vars and children", name, key)
+		if suggestion := didyoumean.NameSuggestion(key, keys); suggestion != "" {
+			warning += fmt.Sprintf("; did you mean %q?", suggestion)
+		}
+		inv.Warnings = append(inv.Warnings, warning)
+	}
 	hosts, err := yamlGroupEntries(name, "hosts", m["hosts"])
 	if err != nil {
 		return err
